@@ -2230,14 +2230,14 @@ static void rainTick(const MineV &m)
 }
 
 // Pile height in rows (0..ATT_ROWS) for n hashes; *cap when past full scale.
-static int rainHeight(double n, bool *cap)
+static int rainHeight(double n, bool *cap, int rows = ATT_ROWS)
 {
   *cap = false;
   if (!(n >= 1.0)) return 0;
   const double l = log2(n);
-  if (l >= RAIN_FULL_LOG2) { *cap = true; return ATT_ROWS; }
-  const int h = 1 + (int)lround((ATT_ROWS - 1) * l / RAIN_FULL_LOG2);
-  return h > ATT_ROWS ? ATT_ROWS : h;
+  if (l >= RAIN_FULL_LOG2) { *cap = true; return rows; }
+  const int h = 1 + (int)lround((rows - 1) * l / RAIN_FULL_LOG2);
+  return h > rows ? rows : h;
 }
 
 void cydSetMineChartMode(int m) { g_mineChartReq = (int8_t)(m < 0 ? 0 : (m >= MINE_CHART_N ? MINE_CHART_N - 1 : m)); }
@@ -2270,14 +2270,48 @@ static void fmtCompact(double v, char *out, size_t n)
 
 // ======================= Unified portrait Mine screen (Option 1) =======================
 // One screen instead of the View 0 / View 1 split:
-//   proportional ribbon MISS | SHR | BLK (64% / 20% / 16%)   y 91..108
-//   live 60 s pulse (View 1 radar sweep)                       y 113..162
-//   32b / 78b pills                                            y 166..177
+//   live 60 s pulse (View 1 radar sweep)                       y 90..138
 //   nonlinear Living Histogram (View 0 rain piles), 48 columns
-//   aligned 1:1 with the ribbon zones                          y 180..262
-//   asymmetric footer: hashes + BEST bits | SHR / BLK badges   y 276..315
+//   MISS | SHR | BLK (64% / 20% / 16%), pills at the top       y 143..273
+//   footer cards aligned under their lanes: MISS + BEST | SHR | BLK  y 276..315
 // Display task only, under g_displayMutex; same redraw budget as before
 // (dots layer at most once per second, partial cell updates).
+static void __attribute__((noinline)) drawUnifiedLaneCard(TFT_eSPI &d, int x0, int x1, int fy0, int ch,
+                                                         const char *label, const char *value, uint32_t count,
+                                                         uint16_t fg, uint16_t bg)
+{
+  const int w = x1 - x0 + 1;
+  d.fillRoundRect(x0, dY(fy0), w, ch, 3, bg);
+  d.drawRoundRect(x0, dY(fy0), w, ch, 3, fg);
+  auto centered = [&](const char *t, unsigned fs, int centerY) {
+    const FT_BBox bb = render.calculateBoundingBox(0, 0, fs, Align::TopLeft, Layout::Horizontal, t);
+    const int tx = x0 + (w - (int)(bb.xMax - bb.xMin)) / 2 - (int)bb.xMin;
+    const int ty = centerY - (int)(bb.yMax - bb.yMin) / 2 - (int)bb.yMin;
+    text(d, t, tx, dY(ty), fs, fg, bg, Align::TopLeft);
+  };
+  auto width = [&](const char *t, unsigned fs) {
+    const FT_BBox bb = render.calculateBoundingBox(0, 0, fs, Align::TopLeft, Layout::Horizontal, t);
+    return (int)(bb.xMax - bb.xMin);
+  };
+  const int avail = w - 4; // 1 px border + 1 px clearance on each side
+  unsigned lf = 11;
+  while (lf > 10 && width(label, lf) > avail) lf--;
+  centered(label, lf, fy0 + 12);
+
+  char v[12];
+  snprintf(v, sizeof(v), "%s", value);
+  unsigned vf = 15;
+  while (vf > 10 && width(v, vf) > avail) vf--;
+  if (width(v, vf) > avail && count >= 10000u)
+  {
+    // Drop the decimal only when the usual compact value cannot fit.
+    const char suffix = count >= 1000000000u ? 'B' : count >= 1000000u ? 'M' : 'K';
+    const uint32_t div = suffix == 'B' ? 1000000000u : suffix == 'M' ? 1000000u : 1000u;
+    snprintf(v, sizeof(v), "%lu%c", (unsigned long)(count / div), suffix);
+  }
+  centered(v, vf, fy0 + 27);
+}
+
 static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const MineV &m)
 {
   (void)r;
@@ -2295,14 +2329,13 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
   const int xa = 8, xb = 231, W = xb - xa + 1;
   const int b32 = xa + (int)lround(W * 0.64);
   const int b78 = b32 + (int)lround(W * 0.20);
-  // v2 order: PULSE label + live pulse under the gauge, then the ribbon sitting
-  // directly on the histogram so the cyan/orange dividers run straight down.
+  // PULSE label + live pulse under the gauge, then the histogram directly below.
   const int labY = 86;                   // "PULSE" label row (ink starts ~4 px lower)
   const int S0 = 100, S1 = 137;           // pulse bars; baseline at S1 + 1
-  const int ry0 = 145, ry1 = 160;        // ribbon, frame ry0-1 .. ry1+1
-  const int hy = 163, HPY = 4, HCH = 3;  // histogram starts right under the ribbon frame
+  const int HR = ATT_ROWS + 5;           // 33 rows fill the space freed by the ribbon
+  const int hy = 143, HPY = 4, HCH = 3;  // histogram starts 4 px under the pulse baseline
   const int pillY = hy + 1, pillW = 25, pillH = 12; // pills on the histogram top rows
-  const int yb = hy + (ATT_ROWS - 1) * HPY + HCH - 1; // 273
+  const int yb = hy + (HR - 1) * HPY + HCH - 1; // 273
   const int fy0 = 276, fy1 = 315;
 
   static int16_t cx[48];
@@ -2347,33 +2380,16 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
 
   const uint16_t laneC[3] = {C_BEST, C_CYAN, C_GOLD};
   const uint16_t kCyanWash = 0x04DF;
-  const uint16_t hdrTint[3] = {mix565(C_BEST, C_BG, 196), mix565(kCyanWash, C_BG, 190), mix565(C_GOLD, C_BG, 196)};
-  const uint16_t frameC = mix565(C_DIM, C_BG, 150);
 
-  // ---------------- frame: clear + ribbon (threshold change / screenshot) ----------------
+  // ---------------- frame: clear (threshold change / screenshot) ----------------
   char kf[64];
-  snprintf(kf, sizeof(kf), "u1|%d|%d|P", tBits, nBits);
+  snprintf(kf, sizeof(kf), "u2|%d|%d|P", tBits, nBits);
   const bool frame = need(W_PROTO_PLOT, kf);
   if (frame)
   {
     banded(0, 89, 240, 231, C_BG, [&] {
       TFT_eSPI &d = out();
       d.fillRect(0, dY(89), 240, 231, C_BG);
-      const int segL[3] = {xa, b32 + 1, b78 + 1};
-      const int segR[3] = {b32 - 1, b78 - 1, xb};
-      const char *nm[3] = {"MISS", "SHR", "BLK"};
-      for (int c = 0; c < 3; c++)
-      {
-        d.fillRect(segL[c], dY(ry0), segR[c] - segL[c] + 1, ry1 - ry0 + 1, hdrTint[c]);
-        const unsigned fs = 11;
-        const FT_BBox bb = render.calculateBoundingBox(0, 0, fs, Align::TopLeft, Layout::Horizontal, nm[c]);
-        const int tx = (segL[c] + segR[c] + 1) / 2 - (int)(bb.xMax - bb.xMin) / 2 - (int)bb.xMin;
-        const int ty = ry0 + ((ry1 - ry0 + 1) - (int)(bb.yMax - bb.yMin)) / 2 - (int)bb.yMin;
-        text(d, nm[c], tx, dY(ty), fs, laneC[c], hdrTint[c], Align::TopLeft);
-      }
-      d.drawRect(xa - 1, dY(ry0 - 1), W + 2, ry1 - ry0 + 3, frameC);
-      d.drawFastVLine(b32, dY(ry0 - 1), ry1 - ry0 + 3, C_CYAN);
-      d.drawFastVLine(b78, dY(ry0 - 1), ry1 - ry0 + 3, C_GOLD);
       text(d, "PULSE", xa, dY(labY), 10, mix565(C_DIM, C_BG, 120), C_BG, Align::TopLeft);
     });
     done(W_PROTO_PLOT, kf);
@@ -2565,7 +2581,7 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
         for (int k = 0; k < 48; k++)
         {
           bool cap = false;
-          const int h = rainHeight(colN[k], &cap);
+          const int h = rainHeight(colN[k], &cap, HR);
           hNow[k] = (uint8_t)(h | (cap ? 0x80 : 0));
           double lo = 0.0, hi = 0.0;
           if (k < 16) { lo = k * missW; hi = (k + 1) * missW; }
@@ -2573,7 +2589,7 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
           else { lo = Nb + (k - 32); hi = lo + 1.0; }
           const double expN = g_rain.hashes > 0.0 ? g_rain.hashes * (exp2(-lo) - exp2(-hi)) : 0.0;
           bool ecap = false;
-          eNow[k] = (uint8_t)rainHeight(expN, &ecap);
+          eNow[k] = (uint8_t)rainHeight(expN, &ecap, HR);
           const uint32_t pm = s_colPulseMs[k];
           pNow[k] = (h > 0 && pm && (uint32_t)(nowMs - pm) < 2000u) ? (uint8_t)(4u - ((nowMs - pm) / 500u)) : 0;
         }
@@ -2583,7 +2599,7 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
       const uint16_t topC[3] = {C_BEST, (uint16_t)0x07FF, C_GOLD};
       const uint16_t expC = mix565(0xFFFF, C_BG, 120);
       auto cellC = [&](uint8_t hv, uint8_t pv, int lane, int j) -> uint16_t {
-        const int h = hv & 0x3F, jb = ATT_ROWS - 1 - j;
+        const int h = hv & 0x3F, jb = HR - 1 - j;
         if (jb >= h) return emptyC[lane];
         if (jb == h - 1) return topC[lane]; // plain cap: no white / pulse highlights
         return pileC[lane];
@@ -2592,7 +2608,7 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
         const int lane = k / 16, x = cx[k], y = hy + j * HPY;
         d.fillRect(x, dY(y), cw[k], HCH, cellC(hv, pv, lane, j));
         (void)ev;
-        if (k == bestK && (ATT_ROWS - 1 - j) >= (hv & 0x3F))
+        if (k == bestK && (HR - 1 - j) >= (hv & 0x3F))
           for (int yy = y; yy < y + HCH; yy++) dropDot(d, yy);
       };
       const Rect q1{b32 - pillW / 2 - 1, pillY - 1, pillW + 2, pillH + 2};
@@ -2612,11 +2628,11 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
         banded(xa, hy, W, yb - hy + 1, C_BG, [&] {
           TFT_eSPI &d = out();
           d.fillRect(xa, dY(hy), W, yb - hy + 1, C_BG);
-          for (int j = 0; j < ATT_ROWS; j++)
+          for (int j = 0; j < HR; j++)
             for (int k = 0; k < 48; k++) drawCell(d, k, j, hNow[k], eNow[k], pNow[k]);
           if (bestK >= 0)
           {
-            const int top = hy + (ATT_ROWS - (hNow[bestK] & 0x3F)) * HPY;
+            const int top = hy + (HR - (hNow[bestK] & 0x3F)) * HPY;
             for (int y = hy + 6; y < top; y++) dropDot(d, y);
           }
           dividers(d, hy, yb);
@@ -2628,10 +2644,10 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
         for (int k = 0; k < 48; k++)
         {
           if (hNow[k] == s_hD[k] && eNow[k] == s_eD[k] && pNow[k] == s_pD[k]) continue;
-          for (int j = 0; j < ATT_ROWS; j++)
+          for (int j = 0; j < HR; j++)
           {
-            const bool expNow = eNow[k] > 0 && j == ATT_ROWS - (int)eNow[k];
-            const bool expOld = s_eD[k] > 0 && j == ATT_ROWS - (int)s_eD[k];
+            const bool expNow = eNow[k] > 0 && j == HR - (int)eNow[k];
+            const bool expOld = s_eD[k] > 0 && j == HR - (int)s_eD[k];
             if (cellC(hNow[k], pNow[k], k / 16, j) == cellC(s_hD[k], s_pD[k], k / 16, j) && expNow == expOld) continue;
             if (inPillU(k, j)) continue;
             banded(cx[k], hy + j * HPY, cw[k], HCH, C_BG, [&] { drawCell(out(), k, j, hNow[k], eNow[k], pNow[k]); });
@@ -2699,7 +2715,7 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
     wkey[W_ATT_DOTS] = ""; s_uFull = true;
   }
 
-  // ---------------- footer: hashes + BEST bits | SHR / BLK badges ----------------
+  // ---------------- footer: lane-aligned MISS + BEST bits | SHR | BLK ----------------
   const AttemptCounters ac = getAttemptCounters();
   const double bestD = g_blockBestDiff > 0.0 ? g_blockBestDiff : m.bestDiffRaw;
   char hs[16], bs[20];
@@ -2719,13 +2735,13 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
       const int ch = fy1 - fy0 + 1;
       // wide primary card
       const uint16_t cardBg = mix565(C_BEST, C_BG, 222);
-      d.fillRoundRect(xa, dY(fy0), 143, ch, 4, cardBg);
-      d.drawRoundRect(xa, dY(fy0), 143, ch, 4, C_BEST);
+      d.fillRoundRect(xa, dY(fy0), b32 - xa, ch, 4, cardBg);
+      d.drawRoundRect(xa, dY(fy0), b32 - xa, ch, 4, C_BEST);
       unsigned vs = 22;
       while (vs > 12 && textW(hs, vs) > 62) vs--;
       text(d, hs, 16, dY(fy0), vs, C_BEST, cardBg, Align::TopLeft);
       const int hw = textW(hs, vs);
-      text(d, "HASHES", 16 + hw + 6, dY(fy0 + 4), 10, mix565(C_DIM, C_BG, 40), cardBg, Align::TopLeft);
+      text(d, "MISS", 16 + hw + 6, dY(fy0 + 4), 11, C_BEST, cardBg, Align::TopLeft);
       text(d, bs, 16, dY(fy0 + 21), 11, C_TEXT, cardBg, Align::TopLeft);
       {
         // same white downward triangle as the BEST marker on the histogram
@@ -2734,18 +2750,11 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
         const int ty = fy0 + 21 + (int)(bb.yMin + bb.yMax) / 2 - 1;
         d.fillTriangle(tx, dY(ty), tx + 4, dY(ty), tx + 2, dY(ty + 2), (uint16_t)0xFFFF);
       }
-      // stacked badges
-      const int bx0 = 156, bw = xb - bx0 + 1;
+      // Narrow cards sit directly under their histogram lanes; the divider
+      // columns (b32, b78) remain as the gaps between adjacent cards.
       const uint16_t sBg = mix565(kCyanWash, C_BG, 190), bBg = mix565(C_GOLD, C_BG, 196);
-      d.fillRoundRect(bx0, dY(fy0), bw, 19, 3, sBg);
-      d.drawRoundRect(bx0, dY(fy0), bw, 19, 3, C_CYAN);
-      text(d, "SHR", bx0 + 6, dY(fy0 + 3), 11, C_CYAN, sBg, Align::TopLeft);
-      text(d, sv, xb - 6, dY(fy0), 16, C_CYAN, sBg, Align::TopRight);
-      const int by0 = fy0 + 21, bh = fy1 - by0 + 1;
-      d.fillRoundRect(bx0, dY(by0), bw, bh, 3, bBg);
-      d.drawRoundRect(bx0, dY(by0), bw, bh, 3, C_GOLD);
-      text(d, "BLK", bx0 + 6, dY(by0 + 3), 11, C_GOLD, bBg, Align::TopLeft);
-      text(d, bv, xb - 6, dY(by0), 16, C_GOLD, bBg, Align::TopRight);
+      drawUnifiedLaneCard(d, b32 + 1, b78 - 1, fy0, ch, "SHR", sv, ac.found, C_CYAN, sBg);
+      drawUnifiedLaneCard(d, b78 + 1, xb, fy0, ch, "BLK", bv, ac.blocks, C_GOLD, bBg);
     });
     done(W_ATT_BINS, kb);
   }
