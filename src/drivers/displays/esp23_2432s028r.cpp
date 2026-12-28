@@ -310,6 +310,12 @@ public:
 
 static DmaWidgetSprite wgt(&tft); // persistent DMA-ready scratch sprite
 static bool wgtReady = false;
+// Set while the widget sprite is lent to a TLS handshake. A screenshot that
+// runs then must not allocate the sprite again, or the heap loan is undone.
+static bool g_tlsLoan = false;
+// Mine-screen lock, dropped while a network fetch runs so screenshots and
+// the panel are not blocked for the whole HTTPS request.
+static std::unique_lock<std::mutex> *s_displayLock = nullptr;
 static TFT_eSprite shot = TFT_eSprite(&tft);
 static std::mutex g_displayMutex;
 static volatile int g_onb = 0;  // onboarding step (OB_*), 0 = off; see "onboarding" below
@@ -337,6 +343,8 @@ static bool ensureWgtReady()
 {
   if (wgtReady)
     return true;
+  if (g_tlsLoan)
+    return false;
 
   // The buffer is reshaped per widget (resize), so what matters is pixel
   // AREA, not height. Largest widgets: landscape protocol footer 304x44 =
@@ -1922,15 +1930,15 @@ static void drawClosestTry(const Rect &r, const MineV &m)
 // Keep ATT_ROW_MS >= 2000 (starvation guard): more rows = more full repaints.
 #define ATT_ROWS 28
 #define ATT_ROW_MS (ATT_WIN_SEC * 1000 / ATT_ROWS) // 2142
-// Mine chart modes (tap the chart / band to cycle 0 -> 1 -> 2 -> 0):
-//  0 = A spectrogram, 1 = rain piles (session leading-zero piles), 2 = E target ruler.
-#define MINE_CHART_N 3
+// Mine chart modes (tap the chart / band to cycle 0 -> 1 -> 0):
+//  0 = Living Histogram (rain piles + live cap pulse & sparks)
+//  1 = Hunt & Chase (60s max-bits radar sweep + near-miss waterfall)
+#define MINE_CHART_N 2
 static uint8_t g_mineChartMode = 0;
 static volatile int8_t g_mineChartReq = -1; // web request, applied by the display task
-#define ATT_STAIR_MS 5000 // Screen 2 staircase row: repainted at most every 5 s
-// Screen 2 (E) target ruler geometry inside the chart body
-#define ATT_SPARK_H 62    // per-second max-bits sweep
-#define ATT_LABEL_H 10    // 0 / 16 / share / NET axis labels under the staircase
+#define HUNT_SWEEP_H 54   // View 1 top strip: 60s per-second max-bits radar sweep
+#define HUNT_ROW_MS  1500 // View 1 waterfall row duration (15 rows ~= 22.5s)
+#define ATT_LABEL_H  10   // 0 / 16 / share / NET axis labels at bottom of View 1
 // ---- Screen 1 rain piles: session counts per leading-zero bit ----
 // Fed ONLY from the display/monitor task (rainTick, at most every RAIN_TICK_MS)
 // out of the existing TAP sample ring and share log: nothing new on any mining
@@ -1950,9 +1958,10 @@ static volatile int8_t g_mineChartReq = -1; // web request, applied by the displ
 struct RainPiles
 {
   uint32_t ver;
-  uint32_t tap[RAIN_TAP_BINS]; // TAP samples per bit bin (any diff; MISS uses those below the live target)
-  uint16_t shr[RAIN_SHR_BINS]; // shares (incl. blocks) per bit bin, from the share log (saturating)
-  double hashes;     // hashes mined while counting (MISS hashes = cnt * hashes / taps)
+  uint32_t tap[RAIN_TAP_BINS];  // TAP samples per half-bit bin (<16 bits scaled by hashes/taps)
+  uint32_t cand[CAND_BIN_COUNT]; // unsampled 16-bit prefilter candidates (16..48 bits, half-bit bins)
+  uint16_t shr[RAIN_SHR_BINS];  // shares (incl. blocks) per bit bin, from the share log (saturating)
+  double hashes;     // hashes mined while counting (MISS <16b hashes = cnt * hashes / taps)
   uint32_t taps;     // TAP samples counted
   uint32_t shareUtc; // newest share already counted (share log dedupe)
   uint32_t crc;
@@ -1961,8 +1970,11 @@ static RainPiles g_rain;
 static bool s_rainInit = false;
 static uint32_t s_rainSampSeq = 0, s_rainShareSeq = 0, s_rainLastMs = 0;
 static uint64_t s_rainLastHashes = 0;
+static uint32_t s_rainLastCand[CAND_BIN_COUNT];
 static volatile bool g_rainResetReq = false; // web reset-session -> applied by rainTick
 static HashSampleRec s_sampBuf[HASH_SAMP_N]; // display task only (figure + rainTick, under g_displayMutex)
+static CandSampleRec s_candBuf[CAND_RING_N]; // display task only (View 1 waterfall, under g_displayMutex)
+static uint32_t s_colPulseMs[48];            // last live hit timestamp per column (View 0 cap flare)
 static int8_t s_rainPend = -1;      // column of the newest landing (next drop to show)
 static bool s_rainPendShare = false; // pending drop is a share / block (wins over samples)
 #define RAIN_DROP_STEP 7             // rows a drop falls per dots tick (4 ticks top to bottom)
@@ -1974,7 +1986,7 @@ void cydRainReset() { g_rainResetReq = true; }
 #define RAIN_SAVE_MS 600000          // 10 min
 #define CHART_SAVE_DEBOUNCE_MS 10000 // view must be stable this long before it is saved
 #define RAIN_PREFS_NS "cyd_rain"
-#define RAIN_VER 0x33494152u         // "RAI3": per-bit layout (older per-column blobs are discarded)
+#define RAIN_VER 0x34494152u         // "RAI4": adds unsampled 16..48b candidate bins (older blobs discarded)
 static uint32_t rainCrc(const RainPiles &r)
 {
   // FNV-1a over everything before the crc field
@@ -2046,12 +2058,11 @@ static int rainShareCol(double bits, double Tb, double Nb, bool netKnown)
   const double shareW = (netKnown && Nb > Tb) ? (Nb - Tb) / 16.0 : 1.0;
   return 16 + rainClampCol((int)floor((bits - Tb) / shareW));
 }
-// The 48 column counts for the live targets. MISS: TAP samples whose bin
-// centre is below Tb (cnt * hashes / taps = hashes); SHARE / BLOCK: shares.
-// rare[k]: MISS column k expects < 1 TAP sample over the counted taps
-// (P(bits >= b) = 2^-b per sample), i.e. too rare to sample at ~4 / s --
-// shaded, so it reads as "out of the sampler's reach", not as a hole.
-static void rainColumns(double Tb, double Nb, bool netKnown, float col[48], bool rare[16])
+// The 48 column counts for the live targets on one unified full-miner scale:
+//  * MISS < 16 bits: uniform TAP samples scaled by hashes / taps
+//  * MISS 16 .. Tb : unsampled 16-bit prefilter candidates (direct counts)
+//  * SHARE / BLOCK : unsampled share log (direct counts)
+static void rainColumns(double Tb, double Nb, bool netKnown, float col[48])
 {
   for (int k = 0; k < 48; k++) col[k] = 0;
   const double sc = g_rain.taps ? g_rain.hashes / (double)g_rain.taps : 0.0;
@@ -2059,18 +2070,18 @@ static void rainColumns(double Tb, double Nb, bool netKnown, float col[48], bool
   {
     if (!g_rain.tap[q]) continue;
     const double b = (q + 0.5) / RAIN_TAP_PER_BIT;
-    if (b >= Tb) continue; // at / above the share target: not a miss here
+    if (b >= (double)CAND_BIN_MIN_BIT || b >= Tb) continue; // >=16b comes from unsampled candidates
     col[rainMissCol(b, Tb)] += (float)((double)g_rain.tap[q] * sc);
+  }
+  for (int c = 0; c < CAND_BIN_COUNT; c++)
+  {
+    if (!g_rain.cand[c]) continue;
+    const double b = (double)CAND_BIN_MIN_BIT + (c + 0.5) / CAND_BIN_PER_BIT;
+    if (b >= Tb) continue; // at / above the share target: counted in SHARE
+    col[rainMissCol(b, Tb)] += (float)g_rain.cand[c];
   }
   for (int h = 0; h < RAIN_SHR_BINS; h++)
     if (g_rain.shr[h]) col[rainShareCol((h + 0.5) / RAIN_SHR_PER_BIT, Tb, Nb, netKnown)] += g_rain.shr[h];
-  const double w = rainMissW(Tb), taps = (double)g_rain.taps;
-  for (int k = 0; k < 16; k++)
-  {
-    const double lo = k * w, hi = (k + 1) * w;
-    const double expect = taps * (exp2(-lo) - exp2(-hi));
-    rare[k] = expect < 1.0;
-  }
 }
 
 static void rainTick(const MineV &m)
@@ -2081,6 +2092,8 @@ static void rainTick(const MineV &m)
   s_rainLastMs = now;
   const uint32_t sseq = getHashSampleSeq(), hseq = getShareHistorySeq();
   const uint64_t tot = getTotalHashes();
+  static uint32_t s_candCur[CAND_BIN_COUNT];
+  getCandidateBins(s_candCur);
   const ShareRec *sh = m.shares; // fillMine just copied the share log (no second copy: RAM)
   static uint32_t s_rainSavedMs = 0, s_chartSeenMs = 0;
   static bool s_rainDirty = false;
@@ -2089,6 +2102,7 @@ static void rainTick(const MineV &m)
   {
     g_rainResetReq = false;
     memset(&g_rain, 0, sizeof(g_rain));
+    memset(s_colPulseMs, 0, sizeof(s_colPulseMs));
     s_rainInit = false;
     s_rainDirty = false;
     rainErase(); // once per user reset (web Reset)
@@ -2110,6 +2124,7 @@ static void rainTick(const MineV &m)
     s_rainSampSeq = sseq;
     s_rainShareSeq = hseq;
     s_rainLastHashes = tot;
+    memcpy(s_rainLastCand, s_candCur, sizeof(s_rainLastCand));
     if (!g_rain.shareUtc)
     {
       const int c = m.nShares;
@@ -2139,13 +2154,32 @@ static void rainTick(const MineV &m)
       g_rain.tap[q]++;
       s_rainDirty = true;
       if (dv >= poolD) continue; // a share: its drop comes from the share log
-      if (!s_rainPendShare) s_rainPend = (int8_t)rainMissCol(32.0 + log2(dv), Tb);
+      const int col = rainMissCol(32.0 + log2(dv), Tb);
+      s_colPulseMs[col] = now;
+      if (!s_rainPendShare && s_rainPend < 0) s_rainPend = (int8_t)col;
     }
   }
   // hashes behind the samples actually read (a ring overrun drops both)
   const double dh = (double)(tot - s_rainLastHashes);
   s_rainLastHashes = tot;
   g_rain.hashes += newS ? dh * ((double)got / (double)newS) : dh;
+  for (int i = 0; i < CAND_BIN_COUNT; i++)
+  {
+    const uint32_t dc = s_candCur[i] - s_rainLastCand[i];
+    if (dc)
+    {
+      g_rain.cand[i] += dc;
+      s_rainLastCand[i] = s_candCur[i];
+      s_rainDirty = true;
+      const double b = (double)CAND_BIN_MIN_BIT + (i + 0.5) / CAND_BIN_PER_BIT;
+      if (b < Tb)
+      {
+        const int col = rainMissCol(b, Tb);
+        s_colPulseMs[col] = now;
+        if (!s_rainPendShare && col > s_rainPend) s_rainPend = (int8_t)col; // highlight deeper near-miss
+      }
+    }
+  }
   if (hseq != s_rainShareSeq)
   {
     // new log entries: newer than the last counted one (a pool switch reloads
@@ -2163,6 +2197,7 @@ static void rainTick(const MineV &m)
       const double bits = 32.0 + log2(r.diff);
       { uint16_t &c = g_rain.shr[rainBin(bits, RAIN_SHR_PER_BIT, RAIN_SHR_BINS)]; if (c != 0xFFFF) c++; }
       const int col = rainShareCol(bits, Tb, Nb, netKnown);
+      s_colPulseMs[col] = now;
       s_rainDirty = true;
       if (!s_rainPendShare || col >= 32) { s_rainPend = (int8_t)col; s_rainPendShare = true; }
       if (r.utc > top) top = r.utc;
@@ -2315,25 +2350,23 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
   const uint16_t bodyTint[3] = {mix565(C_BEST, C_BG, 222), mix565(0x041F, C_BG, 218), mix565(C_GOLD, C_BG, 222)};
   const uint16_t gridC[3] = {mix565(C_BEST, C_BG, 200), mix565(0x041F, C_BG, 202), mix565(C_GOLD, C_BG, 200)};
   const uint16_t divC[3] = {0, mix565(C_CYAN, C_BG, 40), mix565(C_GOLD, C_BG, 40)};
-  // divider pills: one solid rounded cell per digit, stacked (room for 3)
-  // 11 px (odd) so a cell centres exactly on the 1 px divider; 3 px gaps
-  const int pillCell = 11, pillGap = 3;
-  // Pill mask: snapped to whole grid cells (the last cell left of the line,
-  // the line, the first cell right of it; 5 rows) so no cell is ever cut in
-  // half around a pill. The body never paints inside it; the pill layer
-  // paints it solid background first, then the digit squares.
-  const int pillRows = 9; // 9 x 5 px rows: room for a 3-digit stack
-  const int pillRow0 = (yMid - goyS) / SPEC_PY - pillRows / 2;
+  // divider pills: compact horizontal rounded pill ("32b" / "78b") anchored at
+  // the top of each divider just under the lane headers; odd width centres on
+  // the 1 px divider line.
+  const int pillW = 25, pillH = 11;
+  // Pill mask: snapped to whole grid cells around the pill so no cell is ever
+  // sliced in half. The body never paints inside it; the pill layer paints the
+  // backing strip and pill on top of the divider.
+  const int pillRows = 3; // 3 x 5 px rows (13 px tall): 11 px pill + 1 px top/bottom margin
+  const int pillRow0 = 0;
   auto pillRect = [&](int c) -> Rect {
-    // horizontal: the pill's black strip spans divX - pillCell/2 - 1 ..
-    // divX - pillCell/2 + pillCell; widen it to whole 4 px bars on both sides
     const int divX = x0 + c * colW;
-    int L = divX - pillCell / 2 - 1, R = divX - pillCell / 2 + pillCell; // inclusive
+    int L = divX - pillW / 2 - 1, R = divX + pillW / 2 + 1; // inclusive
     for (int lane = c - 1; lane <= c; lane++)
       for (int kk = 0; kk < SPEC_NX; kk++)
       {
         const int bx = x0 + lane * colW + goxL(lane) + kk * SPEC_PX + 1, bxe = bx + SPEC_W - 1;
-        if (bxe >= divX - pillCell / 2 - 1 && bx <= divX - pillCell / 2 + pillCell)
+        if (bxe >= divX - pillW / 2 - 1 && bx <= divX + pillW / 2 + 1)
         {
           if (bx < L) L = bx;
           if (bxe > R) R = bxe;
@@ -2383,9 +2416,9 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
       TFT_eSPI &d = out();
       d.fillRect(x1 + 1, dY(yTop - 1), r.x + r.w - x1 - 1, yBot - yTop + 2, C_BG);
     });
-    if (g_mineChartMode == 2)
+    if (g_mineChartMode == 1)
     {
-      // Screen 2 axis: bucket ticks + sparse labels at the live thresholds
+      // View 1 (Hunt & Chase) axis: bucket ticks + sparse labels at the live thresholds
       const int yLab = yBot - ATT_LABEL_H + 1;
       char tl[8];
       snprintf(tl, sizeof(tl), "%d", (int)floor(32.0 + log2(poolD)));
@@ -2440,148 +2473,68 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
     }
     if (g_mineChartMode == 0)
     {
-    // ---- Screen 0 (A): leading-zero-bit spectrogram ----
-    // Columns (16 per lane) are leading-zero-bit buckets of each real hash:
-    // bits = 32 + log2(difficulty) (difficulty 1 = 32 leading zero bits).
-    // Equal bits per column WITHIN each lane (live thresholds Tb / Nb):
-    //  MISS : 16 equal slices of [0, Tb)            (2 bits/col at diff 1)
-    //  SHARE: 16 equal slices of [Tb, Nb)           (1 bit/col if net unknown)
-    //  BLOCK: one bit per column from Nb
-    // Cell brightness = count in (row, column): 0 | 1 | 2-3 | 4-7 | 8+.
-    const double Tb = 32.0 + log2(poolD); // share target, live from the pool
-    const double Nb = 32.0 + log2(netD);  // network target (when known)
-    static uint16_t cnt[ATT_ROWS][48];
-    static uint8_t shf[ATT_ROWS][16]; // SHARE lane: bit0 accepted, bit1 refused
-    memset(cnt, 0, sizeof(cnt));
-    memset(shf, 0, sizeof(shf));
-    const uint32_t rowEpoch = nowMs / ATT_ROW_MS;
-    auto rowOf = [&](uint32_t ms) -> int {
-      const uint32_t e = ms / ATT_ROW_MS;
-      return e > rowEpoch ? -1 : (int)(rowEpoch - e); // 0 = newest
-    };
-    auto clampCol = [](int k) { return k < 0 ? 0 : (k > 15 ? 15 : k); };
-    const double missW = Tb > 0 ? Tb / 16.0 : 1.0;                       // bits per MISS column
-    const double shareW = (netKnown && Nb > Tb) ? (Nb - Tb) / 16.0 : 1.0; // bits per SHARE column
-    for (int i = 0; i < nSamp; i++)
-    {
-      const bool cand = samp[i].diff < 0;
-      const double dv = cand ? -samp[i].diff : samp[i].diff;
-      if (dv >= poolD || !(dv > 0)) continue; // >= pool: a share (share log)
-      const int j = rowOf(samp[i].ms);
-      if (j < 0 || j >= ATT_ROWS) continue;
-      const double bits = 32.0 + log2(dv);
-      cnt[j][clampCol((int)floor(bits / missW))]++;
-    }
-    {
-      const uint32_t nowU = m.nowUtc;
-      for (int i = 0; i < m.nShares; i++)
-      {
-        const ShareRec &sr = m.shares[i];
-        if (!sr.utc || !nowU || sr.diff <= 0) continue;
-        const uint32_t age = nowU > sr.utc ? nowU - sr.utc : 0;
-        if (age > win) continue;
-        const int j = rowOf(nowMs - age * 1000u);
-        if (j < 0 || j >= ATT_ROWS) continue;
-        const double bits = 32.0 + log2(sr.diff);
-        if (netKnown && sr.diff >= netD)
-          cnt[j][32 + clampCol((int)floor(bits - Nb))]++;
-        else
-        {
-          const int k = clampCol((int)floor((bits - Tb) / shareW));
-          cnt[j][16 + k]++;
-          shf[j][k] |= sr.accepted ? 1 : 2;
-        }
-      }
-    }
-    // 5-step dark -> neon ramp per lane (cyan darks from a bluer cyan: a
-    // darkened 0x07FF drifts green in RGB565)
-    static const uint8_t kRampT[5] = {232, 175, 118, 55, 0};
-    uint16_t ramp[3][5];
-    for (int l = 0; l < 3; l++)
-      for (int q = 0; q < 5; q++)
-        ramp[l][q] = mix565(l == 1 && q < 4 ? (uint16_t)0x04DF : (l == 1 ? (uint16_t)0x07FF : laneC[l]), C_BG,
-                            (l == 1 && q == 0) ? 205 : kRampT[q]); // empty cyan cells need more lift to show
-    auto lvl = [](uint16_t n) -> int { return n == 0 ? 0 : n == 1 ? 1 : n <= 3 ? 2 : n <= 7 ? 3 : 4; };
-
-    const bool full = s_dotsFull || shotOn || rowEpoch != s_lastRowEpoch;
-    const int rowLo = 0, rowHi = full ? ATT_ROWS : 1;
-    auto body = [&] {
-      TFT_eSPI &d = out();
-      if (full) d.fillRect(x0, dY(yTop - 1), x1 - x0 + 1, yBot - yTop + 2, C_BG);
-      for (int j = rowLo; j < rowHi; j++)
-      {
-        const int y = goyS + j * SPEC_PY;
-        for (int k = 0; k < 48; k++)
-        {
-          const int lane = k / 16, kk = k % 16;
-          const int x = x0 + lane * colW + goxL(lane) + kk * SPEC_PX + 1;
-          const uint16_t n = cnt[j][k];
-          if (lane == 1 && n)
-          {
-            if (shf[j][kk] & 1) d.fillRect(x, dY(y), SPEC_W, SPEC_H, (uint16_t)0x07FF);
-            else
-            {
-              d.fillRect(x, dY(y), SPEC_W, SPEC_H, ramp[1][0]);
-              d.drawRect(x, dY(y), SPEC_W, SPEC_H, (uint16_t)0x07FF); // refused: outlined
-            }
-          }
-          else
-            d.fillRect(x, dY(y), SPEC_W, SPEC_H, ramp[lane][lvl(n)]);
-        }
-      }
-      // live targets: cyan = share target, gold = network target
-      for (int c = 1; c < 3; c++) d.drawFastVLine(x0 + c * colW, dY(yTop - 1), yBot - yTop + 2, laneC[c]);
-    };
-    if (full)
-    {
-      // Pushed around the two divider pills (their own layer), so the body
-      // repaint never touches them: above / pill row gaps / below.
-      const Rect p1 = pillRect(1), p2 = pillRect(2);
-      const int bx = x0, bw = x1 - x0 + 1, byT = yTop - 1, byB = yBot + 1;
-      banded(bx, byT, bw, p1.y - byT, C_BG, body);
-      banded(bx, p1.y, p1.x - bx, p1.h, C_BG, body);
-      banded(p1.x + p1.w, p1.y, p2.x - (p1.x + p1.w), p1.h, C_BG, body);
-      banded(p2.x + p2.w, p1.y, bx + bw - (p2.x + p2.w), p1.h, C_BG, body);
-      banded(bx, p1.y + p1.h, bw, byB - (p1.y + p1.h), C_BG, body);
-    }
-    else
-      banded(x0, goyS, x1 - x0 + 1, SPEC_H, C_BG, body); // newest row only
-    if (!shotOn)
-      s_lastRowEpoch = rowEpoch;
-    }
-    else if (g_mineChartMode == 1)
-    {
-    // ---- Screen 1: rain piles (session, doubling per row) ----
+    // ---- View 0: Living Histogram (Rain Piles + Live Pulse & Sparks) ----
     // Full paint only on a frame / screenshot; otherwise only the cells whose
-    // colour changed (a pile top moving up) are pushed, at most once per dots tick.
-    static uint8_t s_rainDrawn[48]; // drawn height | 0x80 when capped | 0x40 when too rare to sample
+    // colour changed (pile top, expected-slope row, or cap pulse decay) are pushed.
+    static uint8_t s_rainDrawn[48];  // drawn height | 0x80 when capped
+    static uint8_t s_expDrawn[48];   // drawn expected-slope height (0..ATT_ROWS)
+    static uint8_t s_pulseDrawn[48]; // drawn cap pulse level (0..4)
     uint8_t hNow[48];
+    uint8_t eNow[48];
+    uint8_t pNow[48];
     {
       // static: a web screenshot renders this from the web server task, whose
-      // stack has no room for 400 more bytes (it crashed); both callers hold
-      // g_displayMutex, so one shared copy is safe.
+      // stack has no room for 400 more bytes; both callers hold g_displayMutex.
       static float colN[48];
-      static bool rare[16];
-      rainColumns(32.0 + log2(poolD), 32.0 + log2(netD), netKnown, colN, rare);
+      const double Tb = 32.0 + log2(poolD), Nb = 32.0 + log2(netD);
+      rainColumns(Tb, Nb, netKnown, colN);
+      const double missW = rainMissW(Tb);
+      const double shareW = (netKnown && Nb > Tb) ? (Nb - Tb) / 16.0 : 1.0;
       for (int k = 0; k < 48; k++)
       {
         bool cap = false;
         const int h = rainHeight(colN[k], &cap);
-        hNow[k] = (uint8_t)(h | (cap ? 0x80 : 0) | ((k < 16 && rare[k] && h == 0) ? 0x40 : 0));
+        hNow[k] = (uint8_t)(h | (cap ? 0x80 : 0));
+        double lo = 0.0, hi = 0.0;
+        if (k < 16) { lo = k * missW; hi = (k + 1) * missW; }
+        else if (k < 32) { lo = Tb + (k - 16) * shareW; hi = lo + shareW; }
+        else { lo = Nb + (k - 32); hi = lo + 1.0; }
+        const double expN = g_rain.hashes > 0.0 ? g_rain.hashes * (exp2(-lo) - exp2(-hi)) : 0.0;
+        bool ecap = false;
+        eNow[k] = (uint8_t)rainHeight(expN, &ecap);
+        // Column-cap pulse: flares bright white/neon on hit and decays over ~2s
+        const uint32_t pm = s_colPulseMs[k];
+        if (h > 0 && pm && (uint32_t)(nowMs - pm) < 2000u)
+        {
+          const uint32_t age = nowMs - pm;
+          pNow[k] = (uint8_t)(4u - (age / 500u)); // 4 -> 3 -> 2 -> 1 -> 0
+        }
+        else
+          pNow[k] = 0;
       }
     }
     const uint16_t emptyC[3] = {mix565(C_BEST, C_BG, 232), mix565(0x04DF, C_BG, 205), mix565(C_GOLD, C_BG, 232)};
     const uint16_t pileC[3] = {mix565(C_BEST, C_BG, 118), mix565(0x04DF, C_BG, 90), mix565(C_GOLD, C_BG, 118)};
     const uint16_t topC[3] = {C_BEST, (uint16_t)0x07FF, C_GOLD};
-    // too rare to sample: neutral grey hatch (every third diagonal) instead of
-    // the lane tint, so an empty top-of-MISS column reads as "out of reach"
-    const uint16_t rareC = mix565(0x8410, C_BG, 205), rareBg = mix565(0x8410, C_BG, 244);
-    auto cellC = [&](uint8_t hv, int lane, int j, int kk) -> uint16_t {
+    const uint16_t expC = mix565(0xFFFF, C_BG, 120); // faint 1 px dotted expected-slope guide
+    auto cellC = [&](uint8_t hv, uint8_t pv, int lane, int j) -> uint16_t {
       const int h = hv & 0x3F, jb = ATT_ROWS - 1 - j; // jb 0 = bottom row
-      if (jb >= h && (hv & 0x40)) return ((j + kk) % 3 == 0) ? rareC : rareBg;
       if (jb >= h) return emptyC[lane];
-      if (jb == h - 1) return (hv & 0x80) ? (uint16_t)0xFFFF : topC[lane];
+      if (jb == h - 1)
+      {
+        if (hv & 0x80) return (uint16_t)0xFFFF;
+        return pv ? mix565(topC[lane], (uint16_t)0xFFFF, (uint8_t)(pv * 58)) : topC[lane];
+      }
       return pileC[lane];
+    };
+    auto drawRainCell = [&](TFT_eSPI &d, int x, int y, uint8_t hv, uint8_t ev, uint8_t pv, int lane, int j) {
+      d.fillRect(x, dY(y), SPEC_W, SPEC_H, cellC(hv, pv, lane, j));
+      if (ev > 0 && j == ATT_ROWS - (int)ev)
+      {
+        const int yd = dY(y + 1);
+        d.drawPixel(x, yd, expC);
+        d.drawPixel(x + 2, yd, expC);
+      }
     };
     const Rect p1 = pillRect(1), p2 = pillRect(2);
     auto inPill = [&](int x, int y) {
@@ -2599,37 +2552,38 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
           for (int k = 0; k < 48; k++)
           {
             const int lane = k / 16, kk = k % 16;
-            d.fillRect(x0 + lane * colW + goxL(lane) + kk * SPEC_PX + 1, dY(goyS + j * SPEC_PY), SPEC_W, SPEC_H,
-                       cellC(hNow[k], lane, j, kk));
+            const int x = x0 + lane * colW + goxL(lane) + kk * SPEC_PX + 1;
+            const int y = goyS + j * SPEC_PY;
+            drawRainCell(d, x, y, hNow[k], eNow[k], pNow[k], lane, j);
           }
         for (int c = 1; c < 3; c++) d.drawFastVLine(x0 + c * colW, dY(yTop - 1), yBot - yTop + 2, laneC[c]);
       };
       const int bx = x0, bw = x1 - x0 + 1, byT = yTop - 1, byB = yBot + 1;
-      banded(bx, byT, bw, p1.y - byT, C_BG, body);
+      if (p1.y > byT) banded(bx, byT, bw, p1.y - byT, C_BG, body);
       banded(bx, p1.y, p1.x - bx, p1.h, C_BG, body);
       banded(p1.x + p1.w, p1.y, p2.x - (p1.x + p1.w), p1.h, C_BG, body);
       banded(p2.x + p2.w, p1.y, bx + bw - (p2.x + p2.w), p1.h, C_BG, body);
-      banded(bx, p1.y + p1.h, bw, byB - (p1.y + p1.h), C_BG, body);
+      if (byB > p1.y + p1.h) banded(bx, p1.y + p1.h, bw, byB - (p1.y + p1.h), C_BG, body);
     }
     else
     {
       for (int k = 0; k < 48; k++)
       {
-        if (hNow[k] == s_rainDrawn[k]) continue; // unchanged pile: nothing to push
+        if (hNow[k] == s_rainDrawn[k] && eNow[k] == s_expDrawn[k] && pNow[k] == s_pulseDrawn[k]) continue;
         const int lane = k / 16, kk = k % 16;
         const int x = x0 + lane * colW + goxL(lane) + kk * SPEC_PX + 1;
         for (int j = 0; j < ATT_ROWS; j++)
         {
-          const uint16_t cn = cellC(hNow[k], lane, j, kk);
+          const bool expNow = eNow[k] > 0 && j == ATT_ROWS - (int)eNow[k];
+          const bool expOld = s_expDrawn[k] > 0 && j == ATT_ROWS - (int)s_expDrawn[k];
           const int y = goyS + j * SPEC_PY;
-          if (cn == cellC(s_rainDrawn[k], lane, j, kk) || inPill(x, y)) continue;
-          banded(x, y, SPEC_W, SPEC_H, C_BG, [&] { out().fillRect(x, dY(y), SPEC_W, SPEC_H, cn); });
+          if ((cellC(hNow[k], pNow[k], lane, j) == cellC(s_rainDrawn[k], s_pulseDrawn[k], lane, j) && expNow == expOld) || inPill(x, y)) continue;
+          banded(x, y, SPEC_W, SPEC_H, C_BG, [&] { drawRainCell(out(), x, y, hNow[k], eNow[k], pNow[k], lane, j); });
         }
       }
     }
     // Drop sprite: the newest landing falls RAIN_DROP_STEP rows per tick into
-    // its column (one bright cell + a dim trail cell), then merges into the
-    // pile. Each tick touches at most 4 cells (old drop + trail, new drop + trail).
+    // its column (bright spark + dim trail), then merges into the pulsing cap.
     static int8_t s_dropK = -1;
     static int8_t s_dropJ = 0;
     auto dropCells = [&](int k, int j, bool on) {
@@ -2641,8 +2595,11 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
         if (jj < 0 || jj >= ATT_ROWS) continue;
         const int y = goyS + jj * SPEC_PY;
         if (inPill(x, y)) continue;
-        const uint16_t c = on ? (t == 0 ? topC[lane] : pileC[lane]) : cellC(hNow[k], lane, jj, kk);
-        banded(x, y, SPEC_W, SPEC_H, C_BG, [&] { out().fillRect(x, dY(y), SPEC_W, SPEC_H, c); });
+        banded(x, y, SPEC_W, SPEC_H, C_BG, [&] {
+          TFT_eSPI &d = out();
+          if (on) d.fillRect(x, dY(y), SPEC_W, SPEC_H, t == 0 ? (uint16_t)0xFFFF : topC[lane]);
+          else drawRainCell(d, x, y, hNow[k], eNow[k], pNow[k], lane, jj);
+        });
       }
     };
     if (shotOn)
@@ -2673,53 +2630,82 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
         else dropCells(s_dropK, s_dropJ, true);
       }
       memcpy(s_rainDrawn, hNow, sizeof(s_rainDrawn));
+      memcpy(s_expDrawn, eNow, sizeof(s_expDrawn));
+      memcpy(s_pulseDrawn, pNow, sizeof(s_pulseDrawn));
     }
     }
     else
     {
-    // ---- Screen 2 (E): target ruler ----
-    // Top: 60 s sweep, one slot per second (slot = second % 60, so a slot never
-    // moves): bar height = most leading-zero bits seen that second; a cursor
-    // gap marks "now" and runs left -> right. Each tick repaints only the two
-    // newest finished slots + the cursor slot (3 small fills), never the sweep.
-    // Bottom: staircase over the same 24 bit buckets as Screen 0, height =
-    // log count over the last 60 s, repainted at most every ATT_STAIR_MS.
+    // ---- View 1: Hunt & Chase (60s Radar Sweep + Near-Miss Waterfall) ----
+    // Top strip: 60s per-second max-bits radar sweep fed by unsampled 16-bit
+    // prefilter candidates + TAP fallback + shares, with pool target (cyan)
+    // and session/round best-diff marker (gold).
+    // Bottom body: scrolling 48-column waterfall fed by TAP (<16b) + unsampled
+    // 16..Tb near-miss candidates + shares, sitting right above the 0/16/32/NET axis.
     const double Tb = 32.0 + log2(poolD);
     const double Nb = 32.0 + log2(netD);
-    const int S0 = yTop, S1 = yTop + ATT_SPARK_H;
+    const int S0 = yTop, S1 = yTop + HUNT_SWEEP_H;
     const int yLab = yBot - ATT_LABEL_H + 1;
-    const int R0 = S1 + 6, R1 = yLab - 2;
+    const int wfY0 = S1 + 5, wfY1 = yLab - 2;
+    int wfRows = (wfY1 - wfY0 + 1 - SPEC_H) / SPEC_PY + 1;
+    if (wfRows < 1) wfRows = 1;
+    if (wfRows > ATT_ROWS) wfRows = ATT_ROWS;
     const int W = x1 - x0 + 1;
-    const uint32_t nowSec = nowMs / 1000;
+    const uint32_t nowSec = nowMs / 1000u;
+
     static float mxb[60];
     static uint8_t shf1[60];
     static float shb[60];
-    static uint16_t c60[24];
-    static uint8_t acc60[8];
-    for (int i = 0; i < 60; i++) { mxb[i] = -1; shf1[i] = 0; shb[i] = -1; }
-    memset(c60, 0, sizeof(c60));
-    memset(acc60, 0, sizeof(acc60));
-    auto missCol = [&](double bits) -> int {
-      if (bits < 1) return 0;
-      if (bits < 2) return 1;
-      if (bits < 4) return 2;
-      if (bits < 16 || Tb <= 16.0) return 3;
-      int q = (int)((bits - 16.0) * 4.0 / (Tb - 16.0));
-      return 4 + (q < 0 ? 0 : (q > 3 ? 3 : q));
+    getCandidateSecMax(nowSec, mxb);
+    for (int i = 0; i < 60; i++) { shf1[i] = 0; shb[i] = -1.0f; }
+
+    // Waterfall grid (static: off the caller stack)
+    static uint16_t cnt[ATT_ROWS][48];
+    static uint8_t shf[ATT_ROWS][16];
+    memset(cnt, 0, sizeof(cnt));
+    memset(shf, 0, sizeof(shf));
+    const uint32_t rowEpoch = nowMs / HUNT_ROW_MS;
+    auto rowOf = [&](uint32_t ms) -> int {
+      const uint32_t e = ms / HUNT_ROW_MS;
+      return e > rowEpoch ? -1 : (int)(rowEpoch - e);
     };
-    auto cl7 = [](int k) { return k < 0 ? 0 : (k > 7 ? 7 : k); };
+    auto clampCol = [](int k) { return k < 0 ? 0 : (k > 15 ? 15 : k); };
+    const double missW = Tb > 0 ? Tb / 16.0 : 1.0;
+    const double shareW = (netKnown && Nb > Tb) ? (Nb - Tb) / 16.0 : 1.0;
+
+    // 1. Uniform TAP samples (fills <16b left half of MISS + sweep fallback)
     for (int i = 0; i < nSamp; i++)
     {
       const bool cand = samp[i].diff < 0;
       const double dv = cand ? -samp[i].diff : samp[i].diff;
       if (dv >= poolD || !(dv > 0)) continue;
-      const uint32_t sec = samp[i].ms / 1000;
-      if (sec > nowSec || nowSec - sec >= 60) continue;
       const double bits = 32.0 + log2(dv);
-      const int sl = sec % 60;
-      if (bits > mxb[sl]) mxb[sl] = bits;
-      c60[missCol(bits)]++;
+      const uint32_t sec = samp[i].ms / 1000u;
+      if (sec <= nowSec && (nowSec - sec) < 60u)
+      {
+        const int sl = (int)(sec % 60u);
+        if (bits > mxb[sl]) mxb[sl] = (float)bits;
+      }
+      if (bits < (double)CAND_BIN_MIN_BIT)
+      {
+        const int j = rowOf(samp[i].ms);
+        if (j >= 0 && j < wfRows)
+          cnt[j][clampCol((int)floor(bits / missW))]++;
+      }
     }
+
+    // 2. Unsampled 16-bit prefilter candidates (lights up 16..Tb right half of MISS!)
+    const int nCand = getCandidateSamples(s_candBuf, CAND_RING_N);
+    for (int i = 0; i < nCand; i++)
+    {
+      const double bits = (double)s_candBuf[i].bitsQ8 / 256.0;
+      if (bits >= Tb) continue; // shares come from share log
+      const int j = rowOf(s_candBuf[i].ms);
+      if (j >= 0 && j < wfRows)
+        cnt[j][clampCol((int)floor(bits / missW))]++;
+    }
+
+    // 3. Shares & blocks (sweep + SHARE/BLOCK waterfall lanes)
     {
       const uint32_t nowU = m.nowUtc;
       for (int i = 0; i < m.nShares; i++)
@@ -2727,86 +2713,132 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
         const ShareRec &sr = m.shares[i];
         if (!sr.utc || !nowU || sr.diff <= 0) continue;
         const uint32_t age = nowU > sr.utc ? nowU - sr.utc : 0;
-        if (age >= 60) continue;
+        if (age >= 60u) continue;
         const double bits = 32.0 + log2(sr.diff);
-        const int sl = (int)((nowSec - age) % 60);
+        const int sl = (int)((nowSec - age) % 60u);
         shf1[sl] |= sr.accepted ? 1 : 2;
-        if (bits > shb[sl]) shb[sl] = bits;
-        if (netKnown && sr.diff >= netD) c60[16 + cl7((int)(bits - Nb))]++;
-        else { const int k = cl7((int)(bits - Tb)); c60[8 + k]++; acc60[k] |= sr.accepted ? 1 : 2; }
+        if (bits > shb[sl]) shb[sl] = (float)bits;
+        const int j = rowOf(nowMs - age * 1000u);
+        if (j >= 0 && j < wfRows)
+        {
+          if (netKnown && sr.diff >= netD)
+            cnt[j][32 + clampCol((int)floor(bits - Nb))]++;
+          else
+          {
+            const int k = clampCol((int)floor((bits - Tb) / shareW));
+            cnt[j][16 + k]++;
+            shf[j][k] |= sr.accepted ? 1 : 2;
+          }
+        }
       }
     }
-    const double lo = 12.0, hi = (Tb + 4.0 > lo + 8.0) ? Tb + 4.0 : lo + 8.0;
+
+    // Radar sweep scale: 14 bits .. max(Tb + 6, 38) bits
+    const double lo = 14.0, hi = (Tb + 6.0 > 38.0) ? Tb + 6.0 : 38.0;
     auto yOf = [&](double b) -> int {
-      if (b < lo) b = lo; if (b > hi) b = hi;
+      if (b < lo) b = lo;
+      if (b > hi) b = hi;
       return S1 - (int)((b - lo) * (S1 - S0 - 2) / (hi - lo));
     };
     const int yT = yOf(Tb);
+    const double bestD = g_blockBestDiff > 0.0 ? g_blockBestDiff : m.bestDiffRaw;
+    const bool hasBest = bestD > 0.0;
+    const double bestBits = hasBest ? (32.0 + log2(bestD)) : 0.0;
+    const int yBest = hasBest ? yOf(bestBits) : -1;
+    const uint16_t bestLineC = mix565(C_GOLD, C_BG, 70);
     auto slotX = [&](int i) { return x0 + i * W / 60; };
     auto drawSlot = [&](TFT_eSPI &d, int sl, bool cursor) {
       const int xa = slotX(sl), w = slotX(sl + 1) - xa;
       d.fillRect(xa, dY(S0), w, S1 - S0 + 1, C_BG);
       for (int x = xa; x < xa + w; x++)
-        if ((x & 3) < 2) d.drawPixel(x, dY(yT), C_CYAN); // share-target dotted line
-      if (cursor) return;
+      {
+        if ((x & 3) < 2) d.drawPixel(x, dY(yT), C_CYAN); // pool target dotted line
+        if (hasBest && (x & 3) == 0) d.drawPixel(x, dY(yBest), bestLineC); // session best marker
+      }
+      if (cursor)
+      {
+        d.drawFastVLine(xa, dY(S0), S1 - S0 + 1, mix565(C_DIM, C_BG, 160));
+        return;
+      }
       if (shf1[sl])
       {
         const int y = yOf(shb[sl]);
-        if (shf1[sl] & 1) d.fillRect(xa, dY(y), w - 1, S1 - y + 1, C_CYAN);
-        else d.drawRect(xa, dY(y), w - 1, S1 - y + 1, C_CYAN); // pool refused
+        if (shf1[sl] & 1) d.fillRect(xa, dY(y), w - 1, S1 - y + 1, (uint16_t)0x07FF);
+        else d.drawRect(xa, dY(y), w - 1, S1 - y + 1, (uint16_t)0x07FF);
       }
-      else if (mxb[sl] >= 0)
+      else if (mxb[sl] >= 0.0f)
       {
         const int y = yOf(mxb[sl]);
         double f = Tb > 16.0 ? (mxb[sl] - 16.0) / (Tb - 16.0) : 1.0;
-        if (f < 0) f = 0; if (f > 1) f = 1;
-        const uint16_t c = mix565(C_BEST, C_BG, (uint8_t)(255 * (1.0 - (0.35 + 0.65 * f))));
+        if (f < 0.0) f = 0.0;
+        if (f > 1.0) f = 1.0;
+        const uint16_t c = mix565(C_BEST, C_BG, (uint8_t)(255.0 * (1.0 - (0.35 + 0.65 * f))));
         d.fillRect(xa, dY(y), w - 1, S1 - y + 1 < 1 ? 1 : S1 - y + 1, c);
       }
     };
-    auto drawStairs = [&](TFT_eSPI &d) {
-      d.fillRect(x0, dY(R0), W, R1 - R0 + 1, C_BG);
-      const int Hh = R1 - R0;
-      for (int k = 0; k < 24; k++)
+
+    // 5-step dark -> neon ramp per lane for the scrolling waterfall
+    static const uint8_t kRampT[5] = {232, 175, 118, 55, 0};
+    uint16_t ramp[3][5];
+    for (int l = 0; l < 3; l++)
+      for (int q = 0; q < 5; q++)
+        ramp[l][q] = mix565(l == 1 && q < 4 ? (uint16_t)0x04DF : (l == 1 ? (uint16_t)0x07FF : laneC[l]), C_BG,
+                            (l == 1 && q == 0) ? 205 : kRampT[q]);
+    auto lvl = [](uint16_t n) -> int { return n == 0 ? 0 : n == 1 ? 1 : n <= 3 ? 2 : n <= 7 ? 3 : 4; };
+
+    auto drawWaterfall = [&](TFT_eSPI &d, int rLo, int rHi, bool clearBg) {
+      if (clearBg) d.fillRect(x0, dY(wfY0 - 1), W, wfY1 - wfY0 + 2, C_BG);
+      for (int j = rLo; j < rHi; j++)
       {
-        const int lane = k / 8, kk = k % 8;
-        const int x = x0 + lane * colW + gox + kk * GRID_CELL + 1;
-        d.fillRect(x, dY(R0), GRID_CELL - 1, Hh + 1, mix565(lane == 1 ? (uint16_t)0x04DF : laneC[lane], C_BG, 232));
-        const uint16_t n = c60[k];
-        if (!n) continue;
-        int h = (int)(Hh * (1.0 + log2((double)n)) / (1.0 + log2(360.0)));
-        if (h < 3) h = 3; if (h > Hh) h = Hh;
-        uint16_t c = laneC[lane];
-        if (lane == 1) c = (acc60[kk] & 1) ? C_CYAN : mix565(C_CYAN, C_BG, 128);
-        d.fillRect(x, dY(R1 - h + 1), GRID_CELL - 1, h, c);
+        const int y = wfY0 + j * SPEC_PY;
+        for (int k = 0; k < 48; k++)
+        {
+          const int lane = k / 16, kk = k % 16;
+          const int x = x0 + lane * colW + goxL(lane) + kk * SPEC_PX + 1;
+          const uint16_t n = cnt[j][k];
+          if (lane == 1 && n)
+          {
+            if (shf[j][kk] & 1) d.fillRect(x, dY(y), SPEC_W, SPEC_H, (uint16_t)0x07FF);
+            else
+            {
+              d.fillRect(x, dY(y), SPEC_W, SPEC_H, ramp[1][0]);
+              d.drawRect(x, dY(y), SPEC_W, SPEC_H, (uint16_t)0x07FF);
+            }
+          }
+          else
+            d.fillRect(x, dY(y), SPEC_W, SPEC_H, ramp[lane][lvl(n)]);
+        }
       }
-      for (int c = 1; c < 3; c++) d.drawFastVLine(x0 + c * colW, dY(R0), R1 - R0 + 1, laneC[c]);
+      for (int c = 1; c < 3; c++) d.drawFastVLine(x0 + c * colW, dY(wfY0 - 1), wfY1 - wfY0 + 2, laneC[c]);
     };
-    static uint32_t s_lastStair = 0xFFFFFFFF;
-    const uint32_t stair = nowMs / ATT_STAIR_MS;
-    const bool fullE = s_dotsFull || shotOn;
-    if (fullE)
+
+    const bool fullH = s_dotsFull || shotOn;
+    const bool scrollWf = fullH || rowEpoch != s_lastRowEpoch;
+    if (fullH)
     {
       banded(x0, yTop - 1, W, yLab - yTop + 1, C_BG, [&] {
         TFT_eSPI &d = out();
         d.fillRect(x0, dY(yTop - 1), W, yLab - yTop + 1, C_BG);
-        for (int sl = 0; sl < 60; sl++) drawSlot(d, sl, sl == (int)(nowSec % 60));
-        drawStairs(d);
+        for (int sl = 0; sl < 60; sl++) drawSlot(d, sl, sl == (int)(nowSec % 60u));
+        d.drawFastHLine(x0, dY(S1 + 2), W, mix565(C_DIM, C_BG, 180));
+        drawWaterfall(d, 0, wfRows, false);
       });
     }
     else
     {
       for (int back = 2; back >= 0; back--) // two newest finished seconds + cursor
       {
-        const int sl = (int)((nowSec + 60 - back) % 60);
+        const int sl = (int)((nowSec + 60u - back) % 60u);
         const int xa = slotX(sl), w = slotX(sl + 1) - xa;
         banded(xa, S0, w, S1 - S0 + 1, C_BG, [&] { drawSlot(out(), sl, back == 0); });
       }
-      if (stair != s_lastStair)
-        banded(x0, R0, W, R1 - R0 + 1, C_BG, [&] { drawStairs(out()); });
+      if (scrollWf)
+        banded(x0, wfY0 - 1, W, wfY1 - wfY0 + 2, C_BG, [&] { drawWaterfall(out(), 0, wfRows, true); });
+      else
+        banded(x0, wfY0, W, SPEC_H, C_BG, [&] { drawWaterfall(out(), 0, 1, false); });
     }
     if (!shotOn)
-      s_lastStair = stair;
+      s_lastRowEpoch = rowEpoch;
     }
     if (!shotOn)
       s_dotsFull = false;
@@ -2824,37 +2856,32 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
   const int nBits = netKnown ? (int)floor(32.0 + log2(netD)) : -1;
   char kp[32];
   snprintf(kp, sizeof(kp), "p|%d|%d|%u", tBits, nBits, (unsigned)g_mineChartMode);
-  if (g_mineChartMode != 2 && need(W_ATT_PILLS, kp))
+  if (g_mineChartMode == 0 && need(W_ATT_PILLS, kp))
   {
     for (int c = 1; c < 3; c++)
     {
       const Rect pr = pillRect(c);
-      char num[6];
+      char num[8];
       const int b = c == 1 ? tBits : nBits;
       if (b < 0) snprintf(num, sizeof(num), "--"); // network target not known yet (no job)
-      else snprintf(num, sizeof(num), "%d", b > 999 ? 999 : b);
+      else snprintf(num, sizeof(num), "%db", b > 999 ? 999 : b);
       banded(pr.x, pr.y, pr.w, pr.h, C_BG, [&] {
         TFT_eSPI &d = out();
-        // the target line keeps running through the pill area
-        d.drawFastVLine(x0 + c * colW, dY(pr.y), pr.h, laneC[c]);
-        const uint16_t fill = c == 1 ? (uint16_t)0x07FF : laneC[c]; // solid neon cell (bright cyan / gold)
-        const uint16_t ink = 0x0000;                           // dark digit
-        const int n = strlen(num);
-        const int stackH = n * pillCell + (n - 1) * pillGap;
         const int divX = x0 + c * colW;
-        const int cx = divX - pillCell / 2; // stack centred on the divider pixel
-        int cy = pr.y + (pr.h - stackH) / 2;
-        // black strip behind the stack: hides the dashes in the gaps; the
-        // divider resumes cleanly above / below
-        d.fillRect(cx - 1, dY(cy - 2), pillCell + 2, stackH + 4, C_BG);
-        for (int i = 0; i < n; i++, cy += pillCell + pillGap)
-        {
-          // Measured on the device: a size-9 digit drawn at y lands on rows
-          // y+3..y+9 (7 px). The cell starts at y+1, leaving 2 px above and below.
-          d.fillRoundRect(cx, dY(cy + 1), pillCell, pillCell, 2, fill);
-          const char ch[2] = {num[i], 0};
-          text(d, ch, divX, dY(cy), 9, ink, fill, Align::TopCenter);
-        }
+        // the target line keeps running through the pill mask area
+        d.drawFastVLine(divX, dY(pr.y), pr.h, laneC[c]);
+        const uint16_t fill = c == 1 ? (uint16_t)0x07FF : laneC[c]; // solid neon pill (bright cyan / gold)
+        const uint16_t ink = 0x0000;                                // dark label
+        const int cx = divX - pillW / 2;
+        const int cy = pr.y + (pr.h - pillH) / 2;
+        // 1 px black collar around the pill so it reads cleanly over the divider
+        d.fillRect(cx - 1, dY(cy - 1), pillW + 2, pillH + 2, C_BG);
+        d.fillRoundRect(cx, dY(cy), pillW, pillH, 3, fill);
+        const unsigned pfs = 8;
+        const FT_BBox bb = render.calculateBoundingBox(0, 0, pfs, Align::TopLeft, Layout::Horizontal, num);
+        const int tx = cx + (pillW - (int)(bb.xMax - bb.xMin)) / 2 - (int)bb.xMin;
+        const int ty = cy + (pillH - (int)(bb.yMax - bb.yMin)) / 2 - (int)bb.yMin;
+        text(d, num, tx, dY(ty), pfs, ink, fill, Align::TopLeft);
       });
     }
     done(W_ATT_PILLS, kp);
@@ -2903,7 +2930,7 @@ static void drawSharesFigure(const Rect &r, const MineV &m)
         {
           // BLOCK = blocks found on the ACTIVE pool (per-pool NVS stats, so per
           // coin): tag the coin so a 0 on POL never reads as a BTC total.
-          text(d, m.coin, cx + cw - 4, dY(cy0 + 6), 8, mix565(col, C_BG, 80), crBg, Align::TopRight);
+          text(d, m.coin, cx + cw - 4, dY(cy0 + 6), 8, mix565(col, C_BG, 20), crBg, Align::TopRight);
         }
         if (showAcc)
         {
@@ -3550,6 +3577,17 @@ static void saveUiPrefs()
 
 // -------------------------------------------------------------- live data --
 
+static void dropDisplayLockForFetch()
+{
+  if (s_displayLock && s_displayLock->owns_lock())
+    s_displayLock->unlock();
+}
+static void restoreDisplayLockAfterFetch()
+{
+  if (s_displayLock && !s_displayLock->owns_lock())
+    s_displayLock->lock();
+}
+
 static void refreshPool()
 {
   // Screen off: nobody sees the pool stats, and each fetch is an HTTPS request
@@ -3559,7 +3597,29 @@ static void refreshPool()
     return;
   if (Settings.PoolAddress != "tn.vkbit.com")
   {
+    // Same heap loan as the market fetches: the pool-stats TLS handshake needs
+    // ~40 KB, and with the widget sprite resident the heap bottomed out near
+    // 0 (crashes at 48-192 B free). Lend the sprite only when a fetch is due.
+    const bool soon = poolFetchSoon();
+    const bool lend = wgtReady && soon;
+    if (lend)
+    {
+      wgt.deleteSprite();
+      wgtReady = false;
+    }
+    if (soon)
+    {
+      g_tlsLoan = true;
+      dropDisplayLockForFetch();
+    }
     pData = getPoolData(); // throttled internally (UPDATE_POOL_min)
+    if (soon)
+    {
+      restoreDisplayLockAfterFetch();
+      g_tlsLoan = false;
+    }
+    if (lend)
+      ensureWgtReady();
   }
   else
   {
@@ -3638,14 +3698,18 @@ void esp32_2432S028R_MinerScreen(unsigned long mElapsed)
     currentDisplayDriver->cyclic_screens[p](mElapsed);
     return;
   }
-  std::lock_guard<std::mutex> lock(g_displayMutex);
+  std::unique_lock<std::mutex> lock(g_displayMutex);
   restorePage = 0;
   mining_data data = getMiningData(mElapsed);
   extern volatile bool g_serialMuted;
   if (!shotOn && !g_serialMuted)
   {
+    s_displayLock = &lock;
     netKpiTick(mElapsed); // price / fee / global hashrate for the web dashboard (runs on screen 0)
     refreshPool();
+    if (!lock.owns_lock())
+      lock.lock();
+    s_displayLock = nullptr;
   }
   uiLive = true;
   ensureChrome(SCR_MINE);
@@ -3683,13 +3747,24 @@ void esp32_2432S028R_OddsScreen(unsigned long mElapsed)
 template <typename F>
 static auto withTlsHeap(F fetch) -> decltype(fetch())
 {
-  const bool lend = wgtReady && marketFetchSoon();
+  const bool soon = marketFetchSoon();
+  const bool lend = wgtReady && soon;
   if (lend)
   {
     wgt.deleteSprite();
     wgtReady = false;
   }
+  if (soon)
+  {
+    g_tlsLoan = true;
+    dropDisplayLockForFetch();
+  }
   auto r = fetch();
+  if (soon)
+  {
+    restoreDisplayLockAfterFetch();
+    g_tlsLoan = false;
+  }
   if (lend)
     ensureWgtReady();
   return r;
@@ -4940,7 +5015,7 @@ void esp32_2432S028R_DoLedStuff(unsigned long frame)
     repaintCached(currentDisplayDriver->current_cyclic_screen);
   }
 
-  // Mine chart 0 -> 1 -> 2 (band tap or /api/minechart): applied here, on the
+  // Mine chart 0 -> 1 -> 0 (band tap or /api/minechart): applied here, on the
   // display task, under the display mutex; the frame key includes the mode,
   // so the next paint redraws the chart once and then goes back to deltas.
   if (g_mineChartReq >= 0)

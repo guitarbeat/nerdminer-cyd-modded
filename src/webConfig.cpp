@@ -473,8 +473,8 @@ static void handleSetScreen()
 }
 
 #if (defined(ESP32_2432S028R) || defined(ESP32_2432S028_2USB)) && !defined(CYD_THEME_CLASSIC)
-// Mine chart body: 0 = spectrogram, 1 = rain piles, 2 = target ruler (same as
-// tapping the MISS | SHARE | BLOCK band). GET reads, POST ?mode=0|1|2 sets.
+// Mine chart body: 0 = living histogram (rain piles + pulse), 1 = hunt & chase
+// (radar sweep + near-miss waterfall). GET reads, POST ?mode=0|1 sets.
 extern void cydSetMineChartMode(int m);
 extern int cydGetMineChartMode();
 static void handleMineChart()

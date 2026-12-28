@@ -199,6 +199,7 @@ void noteJobHeightFromCoinb1(const char *coinb1);
 const char *getMarketError(void);
 // True when the next Market/Clock refresh will run an HTTPS fetch.
 bool marketFetchSoon(void);
+bool poolFetchSoon(void);
 bool getLocalClock(int &hour, int &minute, int &second, int &day, int &month, int &year); // no NTP call (any task)
 long currentDstOffset(void);         // summer-time offset in force now, seconds (AUTO_DST_EU)
 

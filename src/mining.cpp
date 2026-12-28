@@ -198,6 +198,12 @@ static volatile uint32_t s_hsSeq = 0;
 static uint32_t s_tapLastMs = 0;
 static portMUX_TYPE s_hsMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t s_candidates = 0; // 16-bit prefilter hits (local miners)
+static uint32_t s_candBins[CAND_BIN_COUNT] = {0}; // unsampled 16..48 bit half-bit counts
+static CandSampleRec s_candRing[CAND_RING_N];
+static uint16_t s_candHead = 0, s_candCount = 0;
+static uint16_t s_candSecMax[60] = {0};
+static uint32_t s_candSecNum[60] = {0};
+static portMUX_TYPE s_candMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t s_sharesFound = 0, s_sharesSubmitted = 0;
 static volatile uint32_t s_taps = 0;
 static uint64_t s_bootAttempts = 0;
@@ -237,8 +243,68 @@ static void __attribute__((noinline)) hashTapSw(const uint32_t *mid, const uint8
 void noteCandidate(double diff, const uint8_t *hashLE)
 {
   if (diff > 0.0)
+  {
     s_candidates++;
+    const double bits = 32.0 + log2(diff);
+    if (bits >= (double)CAND_BIN_MIN_BIT)
+    {
+      int b = (int)floor((bits - (double)CAND_BIN_MIN_BIT) * CAND_BIN_PER_BIT);
+      if (b >= CAND_BIN_COUNT) b = CAND_BIN_COUNT - 1;
+      if (b >= 0) __atomic_fetch_add(&s_candBins[b], 1u, __ATOMIC_RELAXED);
+
+      const uint32_t now = millis();
+      const uint32_t sec = now / 1000u;
+      const int sl = (int)(sec % 60u);
+      const double bClamp = bits > 255.0 ? 255.0 : bits;
+      const uint16_t bq8 = (uint16_t)(bClamp * 256.0 + 0.5);
+      portENTER_CRITICAL(&s_candMux);
+      s_candRing[s_candHead].bitsQ8 = bq8;
+      s_candRing[s_candHead].ms = now;
+      s_candHead = (uint16_t)((s_candHead + 1) % CAND_RING_N);
+      if (s_candCount < CAND_RING_N) s_candCount++;
+      if (s_candSecNum[sl] != sec)
+      {
+        s_candSecNum[sl] = sec;
+        s_candSecMax[sl] = bq8;
+      }
+      else if (bq8 > s_candSecMax[sl])
+      {
+        s_candSecMax[sl] = bq8;
+      }
+      portEXIT_CRITICAL(&s_candMux);
+    }
+  }
   updateBestDiff(diff, hashLE);
+}
+
+void getCandidateBins(uint32_t out[CAND_BIN_COUNT])
+{
+  for (int i = 0; i < CAND_BIN_COUNT; i++)
+    out[i] = __atomic_load_n(&s_candBins[i], __ATOMIC_RELAXED);
+}
+
+int getCandidateSamples(CandSampleRec *out, int max)
+{
+  portENTER_CRITICAL(&s_candMux);
+  const int n = s_candCount < max ? s_candCount : max;
+  for (int i = 0; i < n; i++)
+    out[i] = s_candRing[(s_candHead + CAND_RING_N - n + i) % CAND_RING_N];
+  portEXIT_CRITICAL(&s_candMux);
+  return n;
+}
+
+void getCandidateSecMax(uint32_t nowSec, float out[60])
+{
+  portENTER_CRITICAL(&s_candMux);
+  for (int sl = 0; sl < 60; sl++)
+  {
+    const uint32_t s = s_candSecNum[sl];
+    if (s > 0 && s <= nowSec && (nowSec - s) < 60u)
+      out[sl] = (float)s_candSecMax[sl] / 256.0f;
+    else
+      out[sl] = -1.0f;
+  }
+  portEXIT_CRITICAL(&s_candMux);
 }
 
 int getHashSamples(HashSampleRec *out, int max)

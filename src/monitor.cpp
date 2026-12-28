@@ -4,6 +4,7 @@
 #include "HTTPClient.h"
 #include <WiFiClientSecure.h>
 #include <NTPClient.h>
+#include <Preferences.h>
 #include <WiFiUdp.h>
 #include <list>
 #include <atomic>
@@ -74,6 +75,27 @@ void setup_monitor(void){
     timeClient.begin();
     
     // Adjust offset depending on your zone
+#if defined(AUTO_DST_US) && defined(ESP32_2432S028R)
+    // One-time fix: the CYD clock was set to -5 (CDT, summer offset) while the
+    // timezone is the STANDARD offset and US summer time is now added
+    // automatically. -5 as a standard offset showed UTC-5 all winter (+1 h in
+    // Chicago). Move it to -6 (CST) once; a later manual choice is kept.
+    if (Settings.Timezone == -5)
+    {
+        Preferences tzp;
+        if (tzp.begin("cyd_tz", false))
+        {
+            if (!tzp.getBool("cst_fix", false))
+            {
+                Settings.Timezone = -6;
+                saveSettingsToFlash(&Settings);
+                tzp.putBool("cst_fix", true);
+                Serial.println("[clock] timezone -5 -> -6 (CST), US summer time automatic");
+            }
+            tzp.end();
+        }
+    }
+#endif
     s_appliedTimezone = Settings.Timezone;
     timeClient.setTimeOffset(3600 * s_appliedTimezone);
 
@@ -139,17 +161,44 @@ static unsigned long mGlobalTry = 0;
 static unsigned long mHeightTry = 0;
 static unsigned long mBTCTry = 0;
 
+// The monitor task (priority 5) shares core 0 with the Arduino loop task
+// (priority 1) that serves the web dashboard. A TLS handshake is CPU-bound, so
+// at priority 5 it starved the web server for seconds (requests timed out).
+// Run the request at priority 0 so the web server keeps answering; the
+// hardware miner on core 1 is unaffected. Priority is restored right after.
+static int tlsGet(HTTPClient &http)
+{
+    const UBaseType_t prev = uxTaskPriorityGet(nullptr);
+    // Priority 1 matches the web server (loopTask). Priority 0 let a busy
+    // dashboard starve the handshake, which stretched the g_hwShaMutex pause.
+    if (prev > 1) vTaskPrioritySet(nullptr, 1);
+    const int code = http.GET();
+    vTaskPrioritySet(nullptr, prev);
+    return code;
+}
+
+// HTTPClient::begin(url) builds its own WiFiClientSecure, whose handshake
+// timeout stays at 120 s. A stalled handshake then holds g_hwShaMutex (and,
+// on the Mine screen, used to hold the display mutex) for up to two minutes.
+static void tlsBegin(HTTPClient &http, WiFiClientSecure &client, const String &url)
+{
+    client.setInsecure();
+    client.setHandshakeTimeout(8);
+    http.begin(client, url);
+}
+
 void updateGlobalData(void){
     
     if(fetchDue(mGlobalUpdate, mGlobalTry, UPDATE_Global_min * 60 * 1000)){
             
         //Make first API call to get global hash and current difficulty
+        WiFiClientSecure tlsClient;
         HTTPClient http;
         http.setTimeout(FETCH_TIMEOUT_ms);
         try {
-        http.begin(mempoolUrl(getGlobalHash));
+        tlsBegin(http, tlsClient, mempoolUrl(getGlobalHash));
         int httpCode;
-        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = http.GET(); } noteFetch(httpCode, "mempool");
+        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = tlsGet(http); } noteFetch(httpCode, "mempool");
 
         if (httpCode == HTTP_CODE_OK) {
             String payload = http.getString();
@@ -196,8 +245,9 @@ void updateGlobalData(void){
 
       
         //Make third API call to get fees
-        http.begin(mempoolUrl(getFees));
-        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = http.GET(); } noteFetch(httpCode, "mempool");
+        tlsClient.stop();
+        tlsBegin(http, tlsClient, mempoolUrl(getFees));
+        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = tlsGet(http); } noteFetch(httpCode, "mempool");
 
         if (httpCode == HTTP_CODE_OK) {
             String payload = http.getString();
@@ -278,12 +328,13 @@ String getBlockHeight(void){
     
     if(fetchDue(mHeightUpdate, mHeightTry, UPDATE_Height_min * 60 * 1000)){
             
+        WiFiClientSecure tlsClient;
         HTTPClient http;
         http.setTimeout(FETCH_TIMEOUT_ms);
         try {
-        http.begin(mempoolUrl(getHeightAPI));
+        tlsBegin(http, tlsClient, mempoolUrl(getHeightAPI));
         int httpCode;
-        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = http.GET(); } noteFetch(httpCode, "mempool");
+        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = tlsGet(http); } noteFetch(httpCode, "mempool");
 
         if (httpCode == HTTP_CODE_OK) {
             String payload = http.getString();
@@ -358,13 +409,14 @@ String getBTCprice(void){
 
     if(fetchDue(mBTCUpdate, mBTCTry, UPDATE_BTC_min * 60 * 1000)){
 
+        WiFiClientSecure tlsClient;
         HTTPClient http;
         http.setTimeout(FETCH_TIMEOUT_ms);
 
         try {
-        http.begin(String("https://api.coingecko.com/api/v3/simple/price?ids=") + coin.priceApiCoinId + "&vs_currencies=" + cur.code);
+        tlsBegin(http, tlsClient, String("https://api.coingecko.com/api/v3/simple/price?ids=") + coin.priceApiCoinId + "&vs_currencies=" + cur.code);
         int httpCode;
-        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = http.GET(); } noteFetch(httpCode, "price API");
+        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = tlsGet(http); } noteFetch(httpCode, "price API");
 
         if (httpCode == HTTP_CODE_OK) {
             String payload = http.getString();
@@ -458,7 +510,11 @@ static bool utcNow(int64_t &utc, bool seedRtc = true)
 // Summer-time offset in seconds for a UTC time (0 without AUTO_DST_EU)
 static long dstOffsetAt(int64_t utc)
 {
-#ifdef AUTO_DST_EU
+#if defined(AUTO_DST_US) && defined(ESP32_2432S028R)
+  // CYD: US rules. Only for zones that observe US DST (standard offsets -10..-5).
+  if (s_appliedTimezone > -5 || s_appliedTimezone < -10) return 0;
+  return tu_usSummerTime(utc, s_appliedTimezone) ? 3600 : 0;
+#elif defined(AUTO_DST_EU)
   return tu_euSummerTime(utc) ? 3600 : 0;
 #else
   (void)utc;
@@ -915,6 +971,7 @@ pool_data getPoolData(void){
         if (WiFi.status() != WL_CONNECTED) return pData;
         WiFiClientSecure client;
         client.setInsecure();
+        client.setHandshakeTimeout(8);
         HTTPClient http;
         http.setTimeout(10000);
         try {
@@ -948,7 +1005,7 @@ pool_data getPoolData(void){
           {
             HW_SHA_REQUEST();
             g_hwShaMutex.lock();
-            httpCode = http.GET();
+            httpCode = tlsGet(http);
             g_hwShaMutex.unlock();
           }
           if (httpCode == HTTP_CODE_OK) {
@@ -1146,6 +1203,13 @@ static bool duePeek(unsigned long lastOk, unsigned long lastTry, unsigned long p
     if (lastTry != 0 && now - lastTry < FETCH_RETRY_ms) return false;
     return true;
 }
+// True when the next refreshPool() will run the pool-stats HTTPS fetch.
+bool poolFetchSoon(void)
+{
+    if (WiFi.status() != WL_CONNECTED) return false;
+    return (mPoolUpdate == 0) || (millis() - mPoolUpdate > UPDATE_POOL_min * 60 * 1000);
+}
+
 bool marketFetchSoon(void)
 {
     return duePeek(mGlobalUpdate, mGlobalTry, UPDATE_Global_min * 60 * 1000) ||

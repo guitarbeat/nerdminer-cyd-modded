@@ -236,6 +236,21 @@ struct HashSampleRec
 int getHashSamples(HashSampleRec *out, int max); // oldest..newest; returns count
 uint32_t getHashSampleSeq(void);                 // bumps on every new sample
 void noteCandidate(double diff, const uint8_t *hashLE); // local miners: 16-bit prefilter hit
+// Unsampled 16-bit prefilter candidate histogram (16.0..48.0 leading zero bits,
+// half-bit bins) + recent candidate ring & 60s per-second max bits for View 1.
+// Updated only in noteCandidate() (~15/s, outside hot loops).
+#define CAND_BIN_MIN_BIT 16
+#define CAND_BIN_PER_BIT 2
+#define CAND_BIN_COUNT   64
+#define CAND_RING_N      320
+struct CandSampleRec
+{
+  uint16_t bitsQ8; // leading-zero bits * 256
+  uint32_t ms;     // millis() when found
+};
+void getCandidateBins(uint32_t out[CAND_BIN_COUNT]);
+int getCandidateSamples(CandSampleRec *out, int max); // oldest..newest
+void getCandidateSecMax(uint32_t nowSec, float out[60]); // max bits per sec%60 (-1 if none)
 
 // Attempt accounting (session = since boot unless noted). MISS = attempts
 // that did not reach the pool share target = attemptsSession - found.

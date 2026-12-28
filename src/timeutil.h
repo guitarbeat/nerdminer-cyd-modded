@@ -62,4 +62,25 @@ static inline bool tu_euSummerTime(int64_t utc)
   return utc >= start && utc < end;
 }
 
+// Day number of the first Sunday of a month.
+static inline int64_t tu_firstSunday(int y, unsigned m)
+{
+  const int64_t first = tu_daysFromCivil(y, m, 1);
+  return first + (7 - tu_weekday(first)) % 7;
+}
+
+// United States daylight saving time (since 2007): from the second Sunday of
+// March, 02:00 local standard time, to the first Sunday of November, 02:00
+// local daylight time (= 01:00 standard). stdOffsetH is the STANDARD UTC
+// offset in hours (America/Chicago: -6).
+static inline bool tu_usSummerTime(int64_t utc, int stdOffsetH)
+{
+  int y; unsigned m, d;
+  tu_civilFromDays(tu_daysOf(utc), y, m, d);
+  const int64_t off = (int64_t)stdOffsetH * 3600;
+  const int64_t start = (tu_firstSunday(y, 3) + 7) * 86400 + 2 * 3600 - off;
+  const int64_t end = tu_firstSunday(y, 11) * 86400 + 1 * 3600 - off;
+  return utc >= start && utc < end;
+}
+
 #endif // NERDMINER_TIMEUTIL_H
