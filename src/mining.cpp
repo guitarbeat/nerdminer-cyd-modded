@@ -1222,6 +1222,10 @@ void runStratumWorker(void *name) {
   uint8_t sha_buffer_swap[128] = {0};
   #endif
 
+  // Exponential backoff for pool reconnects when no backup pool is configured
+  // (1s, 2s, 4s, 8s, capped at 15s; reset to 1s once connected).
+  int poolRetryDelayS = 1;
+
   while(true) {
 
     if(takePoolChange()){
@@ -1229,6 +1233,7 @@ void runStratumWorker(void *name) {
       // its jobs, look the new address up and connect to it below.
       Serial.printf("[STRATUM] Pool settings changed, switching to %s:%d\n", activePoolAddress().c_str(), activePoolPort());
       dropPool();
+      poolRetryDelayS = 1;
     }
       
     if(WiFi.status() != WL_CONNECTED){
@@ -1242,17 +1247,32 @@ void runStratumWorker(void *name) {
 
     if(!checkPoolConnection()){
       MiningJobStop(job_pool, s_submition_map);
-      if (poolFailed())
+      if (poolFailed()) {
+        poolRetryDelayS = 1;
         continue; // try the other pool straight away
-      // Shorter retry delay when backup pool is configured for fast failover
-      int maxWait = backupPoolSet() ? (4 + (s_poolFailures * 3)) : 30;
-      for (int s = 2 + (rand() % maxWait); s > 0; s--) {
+      }
+      // Shorter retry delay when backup pool is configured for fast failover;
+      // otherwise exponential backoff (1s -> 2s -> 4s -> 8s -> 15s cap).
+      int waitS;
+      if (backupPoolSet()) {
+        int maxWait = 4 + (s_poolFailures * 3);
+        waitS = 2 + (rand() % maxWait);
+      } else {
+        waitS = poolRetryDelayS;
+        if (poolRetryDelayS < 15) {
+          poolRetryDelayS *= 2;
+          if (poolRetryDelayS > 15) poolRetryDelayS = 15;
+        }
+        Serial.printf("[STRATUM] Pool unreachable, retrying in %ds\n", waitS);
+      }
+      for (int s = waitS; s > 0; s--) {
         vTaskDelay(1000 / portTICK_PERIOD_MS);
         std::lock_guard<std::mutex> lock(g_settingsMutex);
         if (s_poolChangePending) break;
       }
       continue;
     }
+    poolRetryDelayS = 1; // connected: next incident restarts from 1s
 
     if(!isMinerSuscribed)
     {
@@ -2442,6 +2462,34 @@ static inline void nerd_sha_ll_fill_text_block_sha256_double()
     reg_addr_buf[15] = 0x00000100;
 }
 
+// Classic ESP32 SHA engines (SHA1, SHA2_256, SHA2_384/512) share the physical
+// SHA_TEXT_BASE registers, but esp_sha_lock_engine() locks per algorithm slot
+// (SHA2_384 and SHA2_512 share one slot). Reserve all three slots atomically
+// via nonblocking try-lock before direct register access or peripheral reset,
+// so WPA2 SHA1 and TLS SHA384/512 fall back to software SHA instead of racing
+// on SHA_TEXT_BASE, while never retaining a partial lock that could deadlock.
+static inline void lockClassicShaEngines()
+{
+  for (;;) {
+    if (esp_sha_try_lock_engine(SHA1)) {
+      if (esp_sha_try_lock_engine(SHA2_256)) {
+        if (esp_sha_try_lock_engine(SHA2_512))
+          return;
+        esp_sha_unlock_engine(SHA2_256);
+      }
+      esp_sha_unlock_engine(SHA1);
+    }
+    vTaskDelay(1);
+  }
+}
+
+static inline void unlockClassicShaEngines()
+{
+  esp_sha_unlock_engine(SHA2_512);
+  esp_sha_unlock_engine(SHA2_256);
+  esp_sha_unlock_engine(SHA1);
+}
+
 #ifdef PIPELINED_ASM_MINING
 // Pipelined HW loops: they overlap the CPU's register traffic with the SHA
 // engine's busy time instead of idle-spinning through it. All share one
@@ -2591,7 +2639,7 @@ static bool pl_selftest(pl_mine_fn fn)
 static void pl_select_loop()
 {
   g_hwShaMutex.lock();
-  esp_sha_lock_engine(SHA2_256);
+  lockClassicShaEngines();
   periph_module_reset(PERIPH_SHA_MODULE);
   unsigned n = 0;
   const unsigned chip_rev = efuse_hal_get_major_chip_version();
@@ -2613,7 +2661,7 @@ static void pl_select_loop()
   n = PL_FORCE_LOOP; // A/B testing: 0 fast, 1 +2 margins, 2 wide margins, 3 polled, 4 plain
   #endif
   s_pl_loop = n;
-  esp_sha_unlock_engine(SHA2_256);
+  unlockClassicShaEngines();
   g_hwShaMutex.unlock();
   Serial.printf("[MINER] HW SHA loop: %s\n", s_pl_loops[n].name);
   if (n != 0)
@@ -2742,7 +2790,7 @@ void minerWorkerHw(void * task_id)
       memcpy(sha_buffer, job->sha_buffer, 80);
 
       g_hwShaMutex.lock();
-      esp_sha_lock_engine(SHA2_256);
+      lockClassicShaEngines();
 #ifdef PIPELINED_ASM_MINING
       {
         if (job->id != pipelined_last_job_id)
@@ -2944,7 +2992,7 @@ void minerWorkerHw(void * task_id)
         }
       }
 #endif // PIPELINED_ASM_MINING
-      esp_sha_unlock_engine(SHA2_256);
+      unlockClassicShaEngines();
       g_hwShaMutex.unlock();
       #ifdef DEBUG_MINING
       debugChunkEndUs = esp_timer_get_time();

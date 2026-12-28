@@ -369,7 +369,9 @@ void init_WifiManager()
         Serial.println("WiFi connected");
         Serial.print("IP address: ");
         Serial.println(WiFi.localIP());
-
+        // Modem power save (default) drops frames on weak links, causing pool
+        // disconnects. An always-powered miner prefers a stable link (~+60mA).
+        WiFi.setSleep(false);
 
         // Always-on LAN settings page -- lets the user change pool/wallet/etc.
         // later without re-entering the device's own setup AP.
@@ -420,6 +422,8 @@ void wifiManagerProcess() {
     if (newStatus != oldStatus) {
         if (newStatus == WL_CONNECTED) {
             Serial.println("CONNECTED - Current ip: " + WiFi.localIP().toString());
+            // Keep modem power save disabled across WiFi reconnects (~+60mA).
+            WiFi.setSleep(false);
         } else {
             Serial.print("[Error] - current status: ");
             Serial.println(newStatus);
