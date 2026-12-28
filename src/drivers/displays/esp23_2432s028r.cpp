@@ -2390,7 +2390,6 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
     banded(0, 89, 240, 231, C_BG, [&] {
       TFT_eSPI &d = out();
       d.fillRect(0, dY(89), 240, 231, C_BG);
-      text(d, "PULSE", xa, dY(labY), 10, mix565(C_DIM, C_BG, 120), C_BG, Align::TopLeft);
     });
     done(W_PROTO_PLOT, kf);
     wkey[W_ATT_DOTS] = "";
@@ -2665,7 +2664,6 @@ static void __attribute__((noinline)) drawUnifiedPortrait(const Rect &r, const M
     banded(xa, 89, 60, S0 - 89, C_BG, [&] {
       TFT_eSPI &d = out();
       d.fillRect(xa, dY(89), 60, S0 - 89, C_BG);
-      text(d, "PULSE", xa, dY(labY), 10, mix565(C_DIM, C_BG, 120), C_BG, Align::TopLeft);
     });
     if (!shotOn) s_uFull = false;
     done(W_ATT_DOTS, kd);
